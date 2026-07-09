@@ -13,6 +13,6 @@ dependencies = [
 package = false
 
 [tool.uv.sources]
-jax-verify = { git = "https://github.com/keyis2/jax_verify.git" }
+jax-verify = { git = "https://github.com/keyis2/jax_verify.git", rev = "same_slope" }
 jaxonnxruntime = { git = "https://github.com/keyis2/jaxonnxruntime.git" }
 immrax = { git = "https://github.com/keyis2/immrax", rev = "diffreach" }
