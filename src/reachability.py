@@ -7,7 +7,7 @@ import jax.numpy as jnp
 
 import src.settings as settings
 from src.taylor_model import Interval, QuadPoly, QuadTM
-from src.crown_wrapper import crown
+from src.crown_wrapper import affine_crown, crown
 from src.rhs_eval import build_auto_rhs_analytic
 from src.rhs_eval_nn import build_auto_rhs_nn
 from src.picard import remainder_picard
@@ -19,7 +19,10 @@ from src.symbolic_remainder import (
 
 from jax_verify import IntervalBound, backward_crown_bound_propagation
 
-from src.systems import CT_Dyn_Sys, CT_Ctl_Sys, CT_Plan_Sys, _make_tgrid, DT_Dyn_Sys, DT_Ctl_Sys, DT_Plan_Sys
+from src.systems import (
+    CT_Dyn_Sys, CT_Ctl_Sys, CT_Plan_Sys, DT_Dyn_Sys, DT_Ctl_Sys, DT_Plan_Sys,
+    _horizon_intervals, _make_tgrid, _normalize_action_seq, _positive_step_count,
+)
 
 Array = jax.Array
 
@@ -210,6 +213,7 @@ class CT_Dyn_Reach(CT_Dyn_Sys):
           `init_shrinked` records Picard shrinkage information per step.
         """
         # Normalize, build boxes & initial models
+        n_total_steps = _positive_step_count(n_total_steps, "n_total_steps")
         B = X0_lo.shape[0]
         self.step_boxes = _make_step_boxes(B=B, D=self.D, h=self.step_size)
         result_0 = identity_parameterization(B, self.D, self.V)  # x = I*y (normalized)
@@ -232,77 +236,33 @@ class CT_Dyn_Reach(CT_Dyn_Sys):
         return times, lowers, uppers, xF, init_shrinked
 
 def impose_control_w_crown(new_x0: QuadTM,
-                                     crown_nn: Callable,
-                                     eval_lo: jax.Array,
-                                     eval_hi: jax.Array,
-                                     D_s: int,
-                                     D_a: int, reference: Optional[Array] = None
-                                     ) -> QuadTM:
-    dtype = eval_lo.dtype
-    R_lo = new_x0.R.lo[:, :D_s]
-    R_hi = new_x0.R.hi[:, :D_s]
-    if reference is None:
-        input_lo = jnp.concatenate([eval_lo, R_lo], axis=1) # [B,V+D]
-        input_hi = jnp.concatenate([eval_hi, R_hi], axis=1)
-    else:
-        input_lo = jnp.concatenate([eval_lo, jnp.zeros_like(reference, dtype=dtype), R_lo], axis=1) # [B,V+D_ref+D_s]
-        input_hi = jnp.concatenate([eval_hi, jnp.zeros_like(reference, dtype=dtype), R_hi], axis=1)
-    if settings.CONFIG["FP64_IN_CROWN"]:
-        input_lo = input_lo.astype(jnp.float64)
-        input_hi = input_hi.astype(jnp.float64)
+                           crown_nn: Callable,
+                           eval_lo: jax.Array,
+                           eval_hi: jax.Array,
+                           D_s: int,
+                           D_a: int,
+                           reference: Optional[Array] = None) -> QuadTM:
 
-    affine_weight = new_x0.P.L[:, :D_s]   # [B,D_s,V (D_s+D_a+1)]
-    affine_coeff = new_x0.P.c[:, :D_s] # [B,D_s]
-
+    P, R = new_x0.P, new_x0.R
+    weight, coeff = P.L[:, :D_s], P.c[:, :D_s]
     if reference is not None:
-        affine_weight = jnp.concatenate([affine_weight, jnp.zeros((affine_weight.shape[0], reference.shape[1], affine_weight.shape[2]), dtype=dtype)], axis=1) # [B,D_s+D_ref,V]
-        affine_coeff = jnp.concatenate([affine_coeff, reference], axis=1) # [B,D_s+D_ref]
+        # Fixed references extend the affine output after the state rows.
+        zeros = jnp.zeros((*reference.shape, P.V), dtype=weight.dtype)
+        weight = jnp.concatenate((weight, zeros), axis=1)
+        coeff = jnp.concatenate((coeff, reference), axis=1)
 
-    if settings.CONFIG["FP64_IN_CROWN"]:
-        affine_weight = affine_weight.astype(jnp.float64)
-        affine_coeff = affine_coeff.astype(jnp.float64)
+    slope, center, radius = affine_crown(
+        crown_nn, eval_lo, eval_hi, weight, coeff, eval_lo.dtype,
+        Interval(R.lo[:, :D_s], R.hi[:, :D_s]),
+    )
+    return QuadTM(
+        QuadPoly(P.c.at[:, D_s:].set(center),
+                 P.L.at[:, D_s:].set(slope),
+                 P.Lt.at[:, D_s:].set(0), P.out_shape),
+        Interval(R.lo.at[:, D_s:].set(-radius),
+                 R.hi.at[:, D_s:].set(radius), R.out_shape),
+    )
 
-    def _one(lo, hi, a_weight, a_coeff):
-        res = crown_nn(Interval(lo, hi), a_weight, a_coeff)   # -> CROWNResult(lC,uC,ld,ud)
-        # Use lC as the shared slope; ld/ud as lower/upper biases.
-        T  = res.lC   # [D_a, V]
-        bl = res.ld                  # [D_a]
-        bu = res.ud                  # [D_a]
-        return T, bl, bu
-    T, bl, bu = jax.vmap(_one)(input_lo, input_hi, affine_weight, affine_coeff)             # T:[B,D_a,V+D_ref+D_s]
-
-    T=T.astype(dtype)
-    bl=bl.astype(dtype)
-    bu=bu.astype(dtype)
-
-    T_r = T[:, :, -D_s:]
-    T_r_pos = jnp.where(T_r>=0, T_r, jnp.zeros_like(T_r))
-    T_r_neg = jnp.where(T_r<0, T_r, jnp.zeros_like(T_r))
-    bl = bl + (T_r_pos @ R_lo[:, :, None] + T_r_neg @ R_hi[:, :, None]).squeeze(-1)  # [B,D]
-    bu = bu + (T_r_pos @ R_hi[:, :, None] + T_r_neg @ R_lo[:, :, None]).squeeze(-1)  # [B,D]
-
-    # debug: zero action
-    # B,D_s = X_box.lo.shape[0], X_box.lo.shape[1]
-    # T = jnp.zeros((B, D_a, D_s), dtype=jnp.float64)
-    # bl = jnp.zeros((B, D_a), dtype=jnp.float64)
-    # bu = jnp.zeros((B, D_a), dtype=jnp.float64)
-
-    # Bias center and slack
-    c_vec = 0.5 * (bl + bu)                          # [B,D_a]
-    r_vec = 0.5 * (bu - bl)                          # [B,D_a]
-
-    # Remainder propagation + slack
-
-    # Overwrite last D_a coords
-    P = new_x0.P
-    P.c = P.c.at[:, D_s:].set(c_vec)
-    P.L = P.L.at[:, D_s:].set(T[:, :, :P.L.shape[2]])
-
-    R = new_x0.R
-    R.lo = R.lo.at[:, D_s:].set(-r_vec)
-    R.hi = R.hi.at[:, D_s:].set(r_vec)
-
-    return QuadTM(P, R)
 
 class CT_Ctl_Reach(CT_Ctl_Sys):
     """Neural-network controlled system reachability.
@@ -415,7 +375,9 @@ class CT_Ctl_Reach(CT_Ctl_Sys):
         B = Z0_lo.shape[0]
         D = self.D
         V = self.V
-        n_control_steps = round(n_total_steps / self.n_steps_per_control)
+        n_control_steps = _horizon_intervals(
+            n_total_steps, self.n_steps_per_control, "n_steps_per_control"
+        )
         reference_seq = self._normalize_reference_seq_for_verify(
             reference_seq,
             batch_size=B,
@@ -539,32 +501,6 @@ class CT_Plan_Reach(CT_Plan_Sys):
         # Actions in planning system is given by reference, so no remainder in action dims.
         self.dyn_reach.init_remainder = self.dyn_reach.init_remainder.at[-self.Da:].set(0.0)
 
-    def _normalize_action_seq_for_verify(
-        self,
-        action_seq: Array,
-        *,
-        batch_size: int,
-        n_plan_steps: int,
-        dtype,
-    ) -> Array:
-        action_seq = jnp.asarray(action_seq, dtype=dtype)
-        if action_seq.ndim == 3:
-            if action_seq.shape[2] != self.Da or action_seq.shape[1] != n_plan_steps:
-                raise ValueError(
-                    "action_seq must have shape "
-                    f"(n_plan, {n_plan_steps}, {self.Da}) or "
-                    f"({batch_size}, n_plan, {n_plan_steps}, {self.Da}), got {action_seq.shape}."
-                )
-            n_plan = action_seq.shape[0]
-            return jnp.broadcast_to(action_seq[None, ...], (batch_size, n_plan, n_plan_steps, self.Da))
-        if action_seq.ndim != 4 or action_seq.shape[0] != batch_size or action_seq.shape[2] != n_plan_steps or action_seq.shape[3] != self.Da:
-            raise ValueError(
-                "action_seq must have shape "
-                f"(n_plan, {n_plan_steps}, {self.Da}) or "
-                f"({batch_size}, n_plan, {n_plan_steps}, {self.Da}), got {action_seq.shape}."
-            )
-        return action_seq
-
     def verify(self, Z0_lo: Array, Z0_hi: Array, n_total_steps: int, action_seq: Array):
         """Over-approximate reachable sets for continuous-time open-loop plans.
 
@@ -584,16 +520,19 @@ class CT_Plan_Reach(CT_Plan_Sys):
           `xF` is the final Taylor model state, and
           `init_shrinked` records shrinkage information per step.
         """
+        n_plan_steps = _horizon_intervals(
+            n_total_steps, self.n_steps_per_plan, "n_steps_per_plan"
+        )
         n_partition = Z0_lo.shape[0]
-        action_seq = self._normalize_action_seq_for_verify(
+        action_seq = _normalize_action_seq(
             action_seq,
             batch_size=n_partition,
-            n_plan_steps=n_total_steps // self.n_steps_per_plan,
+            n_plan_steps=n_plan_steps,
+            action_dim=self.Da,
             dtype=Z0_lo.dtype,
         )
 
         n_plan = action_seq.shape[1]
-        n_partition = Z0_lo.shape[0]
         Z0_lo = Z0_lo.repeat(n_plan, axis=0)    # (n_partition*n_plan, D)
         Z0_hi = Z0_hi.repeat(n_plan, axis=0)    # (n_partition*n_plan, D)
         action_seq = action_seq.reshape(n_plan*n_partition, -1, self.Da).transpose((1, 0, 2))  # (n_horizon, n_partition*n_plan, action_dim)
@@ -729,6 +668,7 @@ class DT_Dyn_Reach(DT_Dyn_Sys):
           `xF` is the final Taylor model state, and
           `init_shrinked` stores per-step refinement diagnostics.
         """
+        n_total_steps = _positive_step_count(n_total_steps, "n_total_steps")
         B = X0_lo.shape[0]
 
         # Step boxes: now only parameter-domain boxes (no time dimension).
@@ -748,7 +688,7 @@ class DT_Dyn_Reach(DT_Dyn_Sys):
         iv0 = x_tm0.eval_interval(step_lo, step_hi)
 
         # Discrete grid (k = 0..N). If you want "time", you can output k or k*dt elsewhere.
-        steps = jnp.arange(n_total_steps + 1)
+        steps = _make_tgrid(n_total_steps, self.step_size)
 
         (xF, _, _), (los, his, init_shrinked) = jax.lax.scan(
             self.step_once, (x_tm0, result_0, sr0), None, length=n_total_steps
@@ -861,7 +801,9 @@ class DT_Ctl_Reach(DT_Ctl_Sys):
         B = Z0_lo.shape[0]
         D = self.D
         V = self.V
-        n_control_steps = round(n_total_steps / self.n_steps_per_control)
+        n_control_steps = _horizon_intervals(
+            n_total_steps, self.n_steps_per_control, "n_steps_per_control"
+        )
         reference_seq = self._normalize_reference_seq_for_verify(
             reference_seq,
             batch_size=B,
@@ -908,8 +850,8 @@ class DT_Ctl_Reach(DT_Ctl_Sys):
         # Outer control scan
         (xF, _, _), (los_all, his_all, init_shrinked_all) = jax.lax.scan(control_cell, (x_tm0, result_0, sr0), reference_seq.transpose((1, 0, 2)), length=n_control_steps)
         # Stitch intervals
-        lowers = jnp.concatenate([iv0.lo[:, None, ...], los_all.reshape(B, -1, D)], axis=1)
-        uppers = jnp.concatenate([iv0.hi[:, None, ...], his_all.reshape(B, -1, D)], axis=1)
+        lowers = jnp.concatenate([iv0.lo[:, None, ...], los_all.reshape(-1, B, D).transpose((1, 0, 2))], axis=1)
+        uppers = jnp.concatenate([iv0.hi[:, None, ...], his_all.reshape(-1, B, D).transpose((1, 0, 2))], axis=1)
         # lowers, uppers: (B, n_total_steps+1, D)
         times  = _make_tgrid(n_total_steps, self.step_size)
         return times, lowers, uppers, xF, init_shrinked_all
@@ -966,32 +908,6 @@ class DT_Plan_Reach(DT_Plan_Sys):
             sr_window_size=sr_window_size,
         )
 
-    def _normalize_action_seq_for_verify(
-        self,
-        action_seq: Array,
-        *,
-        batch_size: int,
-        n_plan_steps: int,
-        dtype,
-    ) -> Array:
-        action_seq = jnp.asarray(action_seq, dtype=dtype)
-        if action_seq.ndim == 3:
-            if action_seq.shape[2] != self.Da or action_seq.shape[1] != n_plan_steps:
-                raise ValueError(
-                    "action_seq must have shape "
-                    f"(n_plan, {n_plan_steps}, {self.Da}) or "
-                    f"({batch_size}, n_plan, {n_plan_steps}, {self.Da}), got {action_seq.shape}."
-                )
-            n_plan = action_seq.shape[0]
-            return jnp.broadcast_to(action_seq[None, ...], (batch_size, n_plan, n_plan_steps, self.Da))
-        if action_seq.ndim != 4 or action_seq.shape[0] != batch_size or action_seq.shape[2] != n_plan_steps or action_seq.shape[3] != self.Da:
-            raise ValueError(
-                "action_seq must have shape "
-                f"(n_plan, {n_plan_steps}, {self.Da}) or "
-                f"({batch_size}, n_plan, {n_plan_steps}, {self.Da}), got {action_seq.shape}."
-            )
-        return action_seq
-
     def verify(self, Z0_lo: Array, Z0_hi: Array, n_total_steps: int, action_seq: Array):
         """Over-approximate reachable sets for discrete-time open-loop plans.
 
@@ -1011,16 +927,19 @@ class DT_Plan_Reach(DT_Plan_Sys):
           `xF` is the final Taylor model state, and
           `init_shrinked` stores per-step refinement diagnostics.
         """
+        n_plan_steps = _horizon_intervals(
+            n_total_steps, self.n_steps_per_plan, "n_steps_per_plan"
+        )
         n_partition = Z0_lo.shape[0]
-        action_seq = self._normalize_action_seq_for_verify(
+        action_seq = _normalize_action_seq(
             action_seq,
             batch_size=n_partition,
-            n_plan_steps=n_total_steps // self.n_steps_per_plan,
+            n_plan_steps=n_plan_steps,
+            action_dim=self.Da,
             dtype=Z0_lo.dtype,
         )
 
         n_plan = action_seq.shape[1]
-        n_partition = Z0_lo.shape[0]
         Z0_lo = Z0_lo.repeat(n_plan, axis=0)    # (n_partition*n_plan, D)
         Z0_hi = Z0_hi.repeat(n_plan, axis=0)    # (n_partition*n_plan, D)
         action_seq = action_seq.reshape(n_plan*n_partition, -1, self.Da).transpose((1, 0, 2))  # (n_horizon, n_partition*n_plan, action_dim)

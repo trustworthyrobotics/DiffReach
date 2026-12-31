@@ -129,7 +129,9 @@ def symbolic_step_linear(
     # scales
     range_of_x0 = next_tmv.eval_interval(eval_lo, eval_hi)  # (B,D)
     S = jnp.maximum(jnp.abs(range_of_x0.hi), jnp.abs(range_of_x0.lo))    # (B,D)
-    invS = 1.0 / (S + eps)
+    # The next seed multiplies by S. Changing any nonzero divisor here
+    # would contract the reconstituted set, most visibly for tiny boxes.
+    invS = 1.0 / jnp.where(S == 0, eps, S)
     
     # rows scaled by invS
     next_tmv = next_tmv.scale(invS)

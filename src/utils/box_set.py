@@ -26,6 +26,8 @@ def split_initial_box(x0_lo: jnp.ndarray,
         splits = tuple(int(s) for s in splits_per_dim)
         assert len(splits) == D, "splits_per_dim must have length D"
 
+    if any(n < 1 for n in splits):
+        raise ValueError("Each dimension needs at least one partition")
     return _split_initial_box_jit(x0_lo, x0_hi, splits)
 
 @partial(jax.jit, static_argnames=("splits",))
@@ -45,6 +47,8 @@ def _split_initial_box_jit(x0_lo: jnp.ndarray,
     widths = (x0_hi - x0_lo)                                 # (B, D)
     parts_lo = x0_lo[:, None, :] + widths[:, None, :] * frac_lo[None, :, :]  # (B, M, D)
     parts_hi = x0_lo[:, None, :] + widths[:, None, :] * frac_hi[None, :, :]  # (B, M, D)
+    # lo + (hi - lo) can lose hi entirely when the endpoints differ in scale.
+    parts_hi = jnp.where(idx + 1 == s, x0_hi[:, None, :], parts_hi)
 
     # Flatten batch and grid into one list of boxes
     B = x0_lo.shape[0]
@@ -112,10 +116,12 @@ def calculate_volume(lowers: jnp.ndarray, uppers: jnp.ndarray, union_init: bool 
         uppers: [n_partitions, n_steps, state_dim]
         
     Returns:
-        Scalar: The average (over steps) of the total volume (summed over partitions).
+        Average over steps of the total volume, optionally retaining time
+        or partition axes. Invalid boxes have infinite cost.
     """
-    # 1. Calculate raw widths, clipping negative values to 0
-    raw_widths = jnp.maximum(uppers - lowers, 0.0)  # Shape: [P, S, D]
+    # Preserve invalid enclosures through normalization, including in MPC.
+    raw_widths = uppers - lowers
+    valid = jnp.all(jnp.isfinite(raw_widths) & (raw_widths >= 0), axis=-1)
 
     # 2. Calculate normalization factor based on the initial step (time index 0)
     if union_init:
@@ -148,6 +154,8 @@ def calculate_volume(lowers: jnp.ndarray, uppers: jnp.ndarray, union_init: bool 
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
+    valid_scale = jnp.all(valid[:, 0]) if union_init else valid[:, :1]
+    box_volumes = jnp.where(valid & valid_scale, box_volumes, jnp.inf)
     if keep_batch:
         total_vol_per_step = box_volumes  # Shape: [P, S]
     else:

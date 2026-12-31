@@ -2,6 +2,8 @@
 from __future__ import annotations
 from typing import Callable, Tuple, Optional, Literal
 from functools import partial
+from math import ceil
+from operator import index
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -13,9 +15,58 @@ Array = jax.Array
 # Utilities
 # -----------------------------
 
+def _positive_step_count(value: int, name: str) -> int:
+    """Validate a static count used for array shapes and scan lengths."""
+    try:
+        if isinstance(value, bool):
+            raise TypeError
+        count = index(value)
+    except TypeError:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}.") from None
+    if count <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    return count
+
+
+def _horizon_intervals(n_total_steps: int, period: int, period_name: str) -> int:
+    total = _positive_step_count(n_total_steps, "n_total_steps")
+    period = _positive_step_count(period, period_name)
+    intervals, remainder = divmod(total, period)
+    if remainder:
+        raise ValueError(
+            f"n_total_steps ({total}) must be divisible by {period_name} ({period})."
+        )
+    return intervals
+
+
+def _normalize_action_seq(
+    action_seq: Array,
+    *,
+    n_plan_steps: int,
+    action_dim: int,
+    dtype,
+    batch_size: Optional[int] = None,
+) -> Array:
+    action_seq = jnp.asarray(action_seq, dtype=dtype)
+    step_shape = (n_plan_steps, action_dim)
+    if action_seq.ndim == 3 and action_seq.shape[0] > 0 and action_seq.shape[1:] == step_shape:
+        if batch_size is None:
+            return action_seq
+        return jnp.broadcast_to(action_seq, (batch_size, *action_seq.shape))
+
+    expected_shape = f"(n_plan, {n_plan_steps}, {action_dim})"
+    if batch_size is not None:
+        if (action_seq.ndim == 4 and action_seq.shape[0] == batch_size
+                and action_seq.shape[1] > 0 and action_seq.shape[2:] == step_shape):
+            return action_seq
+        expected_shape += f" or ({batch_size}, n_plan, {n_plan_steps}, {action_dim})"
+    raise ValueError(
+        f"action_seq must have shape {expected_shape} with n_plan > 0, got {action_seq.shape}."
+    )
+
+
 def _make_tgrid(n_total_steps: int, step: float) -> Array:
     """Build a uniform time grid [0, step, 2*step, ..., horizon]. (horizon = n_total_steps * step)"""
-    # ensure last point is exactly horizon if divisible, else n*step
     t = jnp.arange(n_total_steps + 1) * step
     return t
 
@@ -45,7 +96,7 @@ def _grid_points_in_box(lo: Array, hi: Array, num: int) -> Array:
     """
     D = lo.shape[0]
     # choose K so that K^D >= num
-    K = int(jnp.ceil(num ** (1.0 / max(D, 1))))
+    K = ceil(num ** (1.0 / max(D, 1)))
     # 1D linspaces for each dim
     axes = [jnp.linspace(lo[i], hi[i], K) for i in range(D)]
     # meshgrid -> (D, K,...,K) then reshape to (K^D, D)
@@ -132,6 +183,7 @@ class CT_Dyn_Sys:
         assert solver == "rk4", "Only rk4 is implemented for now."
         D = self.state_dim
         assert X0_lo.shape == (D,) and X0_hi.shape == (D,), "bounds must be (D,)"
+        n_total_steps = _positive_step_count(n_total_steps, "n_total_steps")
         if sampler == "grid":
             X0s = _grid_points_in_box(X0_lo, X0_hi, n_samples)  # (B,D)
         else:
@@ -162,7 +214,7 @@ class CT_Ctl_Sys:
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.controller = controller
-        self.n_steps_per_control = n_steps_per_control
+        self.n_steps_per_control = _positive_step_count(n_steps_per_control, "n_steps_per_control")
         self.step_size = step_size
         self.reference_dim = reference_dim
 
@@ -204,7 +256,7 @@ class CT_Ctl_Sys:
         return jnp.concatenate([x_s, u], axis=0)
 
     def _simulate(self, z0: Array, *, start: float, n_control_steps: int, reference_seq: Optional[Array] = None) -> Array:
-        """Simulate one closed-loop trajectory; returns (n_control_steps+1, D)."""
+        """Simulate one closed-loop trajectory; returns (n_total_steps+1, D)."""
         reference_seq = self._normalize_reference_seq(
             reference_seq,
             n_control_steps=n_control_steps,
@@ -256,13 +308,15 @@ class CT_Ctl_Sys:
           and `trajs` has shape
           `(n_samples, n_total_steps + 1, state_dim + action_dim)`.
         """
+        n_control_steps = _horizon_intervals(
+            n_total_steps, self.n_steps_per_control, "n_steps_per_control"
+        )
         if sampler == "grid":
             Z0s = _grid_points_in_box(Z0_lo, Z0_hi, n_samples)
         else:
             Z0s = _random_points_in_box(key, Z0_lo, Z0_hi, n_samples)
 
         t_grid = _make_tgrid(n_total_steps, self.step_size)
-        n_control_steps = round(n_total_steps / self.n_steps_per_control)
         
         sim_one = lambda z0: self._simulate(z0, start=0.0, n_control_steps=n_control_steps, reference_seq=reference_seq)
         trajs = jax.vmap(sim_one)(Z0s)
@@ -281,35 +335,12 @@ class CT_Plan_Sys:
         self.rhs = rhs
         self.state_dim = state_dim
         self.action_dim = action_dim
-        self.n_steps_per_plan = n_steps_per_plan
+        self.n_steps_per_plan = _positive_step_count(n_steps_per_plan, "n_steps_per_plan")
         self.step_size = step_size
 
         self.total_dim = self.state_dim + self.action_dim
         # Internal dynamics engine over the augmented state
         self.dynamics = CT_Dyn_Sys(rhs=self.rhs, state_dim=self.total_dim, step_size=self.step_size)
-
-    def _normalize_action_seq(
-        self,
-        action_seq: Array,
-        *,
-        n_total_steps: int,
-        dtype,
-    ) -> Array:
-        action_seq = jnp.asarray(action_seq, dtype=dtype)
-        if action_seq.ndim != 3 or action_seq.shape[2] != self.action_dim:
-            raise ValueError(
-                "action_seq must have shape "
-                f"(n_plan, n_plan_steps, {self.action_dim}), got {action_seq.shape}."
-            )
-
-        n_plan_steps = action_seq.shape[1]
-        if n_total_steps != n_plan_steps * self.n_steps_per_plan:
-            raise ValueError(
-                "action_seq shape mismatch: expected n_total_steps == "
-                f"n_plan_steps * n_steps_per_plan, got {n_total_steps} != "
-                f"{n_plan_steps} * {self.n_steps_per_plan}."
-            )
-        return action_seq
 
     def _apply_plan(self, x_aug: Array, u: Array) -> Array:
         """Overwrite action coordinates with controller output at a boundary.
@@ -321,8 +352,8 @@ class CT_Plan_Sys:
         x_s = x_aug[:, :self.state_dim]
         return jnp.concatenate([x_s, u], axis=1)
 
-    def _simulate(self, z0: Array, action_seq: Array, *, start: int) -> Array:
-        """Simulate one open-loop trajectory; returns (n_plan, n_plan_steps+1, D)."""
+    def _simulate(self, z0: Array, action_seq: Array, *, start: float) -> Array:
+        """Simulate one open-loop trajectory; returns (n_plan, n_total_steps+1, D)."""
         # z0: (n_plan, D), action_seq: (n_plan, n_plan_steps, Da)
         def one_interval(carry, u):
             t_curr, z_curr = carry
@@ -332,7 +363,7 @@ class CT_Plan_Sys:
             sim_one = lambda x0: self.dynamics._simulate(x0, start=t_curr, n_steps=self.n_steps_per_plan)
             seg = jax.vmap(sim_one)(z_curr)  # (n_plan, K+1, D)
             z_next = seg[:, -1]
-            t_next = t_curr + self.n_steps_per_plan
+            t_next = t_curr + self.n_steps_per_plan * self.step_size
             seg_wo_first = seg[:, 1:]  # (n_plan, K,D)
             return (t_next, z_next), seg_wo_first
 
@@ -340,7 +371,7 @@ class CT_Plan_Sys:
         (_, _), segs = lax.scan(one_interval, (start, z0), action_seq)  # segs: (n_plan_steps, n_plan, K,D)
         
         z0_applied = self._apply_plan(z0, action_seq[0])[:,None,:]  # (n_plan,1,D)
-        traj = jnp.concatenate([z0_applied, segs.reshape(z0_applied.shape[0], -1, self.total_dim)], axis=1)
+        traj = jnp.concatenate([z0_applied, segs.transpose(1, 0, 2, 3).reshape(z0_applied.shape[0], -1, self.total_dim)], axis=1)
         return traj
 
     def simulate(
@@ -372,9 +403,13 @@ class CT_Plan_Sys:
           and `trajs` has shape
           `(n_samples, n_plan, n_total_steps + 1, state_dim + action_dim)`.
         """
-        action_seq = self._normalize_action_seq(
+        n_plan_steps = _horizon_intervals(
+            n_total_steps, self.n_steps_per_plan, "n_steps_per_plan"
+        )
+        action_seq = _normalize_action_seq(
             action_seq,
-            n_total_steps=n_total_steps,
+            n_plan_steps=n_plan_steps,
+            action_dim=self.action_dim,
             dtype=Z0_lo.dtype,
         )
 
@@ -383,14 +418,14 @@ class CT_Plan_Sys:
         else:
             Z0s = _random_points_in_box(key, Z0_lo, Z0_hi, n_samples)
 
-        n_plan, n_plan_steps = action_seq.shape[0], action_seq.shape[1]
+        n_plan = action_seq.shape[0]
         t_grid = _make_tgrid(n_total_steps, self.step_size)
 
         Z0s = Z0s[:, None, :].repeat(n_plan, axis=1)  # (n_samples, n_plan, D)
         
-        sim_one = lambda z0: self._simulate(z0, action_seq, start=0)
+        sim_one = lambda z0: self._simulate(z0, action_seq, start=0.0)
         trajs = jax.vmap(sim_one)(Z0s)
-        # trajs: (n_samples, n_plan, n_plan_steps+1, D)
+        # trajs: (n_samples, n_plan, n_total_steps+1, D)
         return t_grid, trajs
 
 
@@ -410,8 +445,9 @@ class DT_Dyn_Sys:
                  step_size: int = 1):
         self.rhs = rhs
         self.state_dim = state_dim
-        self.step_size = step_size
-        assert step_size == 1, "For DT_Dyn_Sys, step_size must be 1."
+        if step_size != 1:
+            raise ValueError("Discrete-time dynamics require step_size=1.")
+        self.step_size = 1
 
     # ---- single-IC simulation ----
     def _simulate(self, x0: Array, start: int, n_steps: int) -> Array:
@@ -463,6 +499,7 @@ class DT_Dyn_Sys:
         """
         D = self.state_dim
         assert X0_lo.shape == (D,) and X0_hi.shape == (D,), "bounds must be (D,)"
+        n_total_steps = _positive_step_count(n_total_steps, "n_total_steps")
         if sampler == "grid":
             X0s = _grid_points_in_box(X0_lo, X0_hi, n_samples)  # (B,D)
         else:
@@ -493,10 +530,11 @@ class DT_Ctl_Sys:
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.controller = controller
-        self.n_steps_per_control = n_steps_per_control
-        self.step_size = step_size
+        self.n_steps_per_control = _positive_step_count(n_steps_per_control, "n_steps_per_control")
+        if step_size != 1:
+            raise ValueError("Discrete-time dynamics require step_size=1.")
+        self.step_size = 1
         self.reference_dim = reference_dim
-        assert step_size == 1, "For DT_Dyn_Sys, step_size must be 1."
 
         self.total_dim = self.state_dim + self.action_dim
         # Internal dynamics engine over the augmented state
@@ -536,7 +574,7 @@ class DT_Ctl_Sys:
         return jnp.concatenate([x_s, u], axis=0)
 
     def _simulate(self, z0: Array, *, start: int, n_control_steps: int, reference_seq: Optional[Array] = None) -> Array:
-        """Simulate one closed-loop trajectory; returns (n_control_steps+1, D)."""
+        """Simulate one closed-loop trajectory; returns (n_total_steps+1, D)."""
         reference_seq = self._normalize_reference_seq(
             reference_seq,
             n_control_steps=n_control_steps,
@@ -588,13 +626,15 @@ class DT_Ctl_Sys:
           and `trajs` has shape
           `(n_samples, n_total_steps + 1, state_dim + action_dim)`.
         """
+        n_control_steps = _horizon_intervals(
+            n_total_steps, self.n_steps_per_control, "n_steps_per_control"
+        )
         if sampler == "grid":
             Z0s = _grid_points_in_box(Z0_lo, Z0_hi, n_samples)
         else:
             Z0s = _random_points_in_box(key, Z0_lo, Z0_hi, n_samples)
 
         t_grid = _make_tgrid(n_total_steps, self.step_size)
-        n_control_steps = round(n_total_steps / self.n_steps_per_control)
         sim_one = lambda z0: self._simulate(z0, start=0, n_control_steps=n_control_steps, reference_seq=reference_seq)
         trajs = jax.vmap(sim_one)(Z0s)
         return t_grid, trajs
@@ -612,36 +652,14 @@ class DT_Plan_Sys:
         self.rhs = rhs
         self.state_dim = state_dim
         self.action_dim = action_dim
-        self.n_steps_per_plan = n_steps_per_plan
-        self.step_size = step_size
-        assert step_size == 1, "For DT_Dyn_Sys, step_size must be 1."
+        self.n_steps_per_plan = _positive_step_count(n_steps_per_plan, "n_steps_per_plan")
+        if step_size != 1:
+            raise ValueError("Discrete-time dynamics require step_size=1.")
+        self.step_size = 1
 
         self.total_dim = self.state_dim + self.action_dim
         # Internal dynamics engine over the augmented state
         self.dynamics = DT_Dyn_Sys(rhs=self.rhs, state_dim=self.total_dim, step_size=self.step_size)
-
-    def _normalize_action_seq(
-        self,
-        action_seq: Array,
-        *,
-        n_total_steps: int,
-        dtype,
-    ) -> Array:
-        action_seq = jnp.asarray(action_seq, dtype=dtype)
-        if action_seq.ndim != 3 or action_seq.shape[2] != self.action_dim:
-            raise ValueError(
-                "action_seq must have shape "
-                f"(n_plan, n_plan_steps, {self.action_dim}), got {action_seq.shape}."
-            )
-
-        n_plan_steps = action_seq.shape[1]
-        if n_total_steps != n_plan_steps * self.n_steps_per_plan:
-            raise ValueError(
-                "action_seq shape mismatch: expected n_total_steps == "
-                f"n_plan_steps * n_steps_per_plan, got {n_total_steps} != "
-                f"{n_plan_steps} * {self.n_steps_per_plan}."
-            )
-        return action_seq
 
     def _apply_plan(self, x_aug: Array, u: Array) -> Array:
         """Overwrite action coordinates with controller output at a boundary.
@@ -654,7 +672,7 @@ class DT_Plan_Sys:
         return jnp.concatenate([x_s, u], axis=1)
 
     def _simulate(self, z0: Array, action_seq: Array, *, start: int) -> Array:
-        """Simulate one open-loop trajectory; returns (n_plan, n_plan_steps+1, D)."""
+        """Simulate one open-loop trajectory; returns (n_plan, n_total_steps+1, D)."""
         # z0: (n_plan, D), action_seq: (n_plan, n_plan_steps, Da)
         def one_interval(carry, u):
             t_curr, z_curr = carry
@@ -672,7 +690,7 @@ class DT_Plan_Sys:
         (_, _), segs = lax.scan(one_interval, (start, z0), action_seq)  # segs: (n_plan_steps, n_plan, K,D)
         
         z0_applied = self._apply_plan(z0, action_seq[0])[:,None,:]  # (n_plan,1,D)
-        traj = jnp.concatenate([z0_applied, segs.reshape(z0_applied.shape[0], -1, self.total_dim)], axis=1)
+        traj = jnp.concatenate([z0_applied, segs.transpose(1, 0, 2, 3).reshape(z0_applied.shape[0], -1, self.total_dim)], axis=1)
         return traj
 
     def simulate(
@@ -704,9 +722,13 @@ class DT_Plan_Sys:
           and `trajs` has shape
           `(n_samples, n_plan, n_total_steps + 1, state_dim + action_dim)`.
         """
-        action_seq = self._normalize_action_seq(
+        n_plan_steps = _horizon_intervals(
+            n_total_steps, self.n_steps_per_plan, "n_steps_per_plan"
+        )
+        action_seq = _normalize_action_seq(
             action_seq,
-            n_total_steps=n_total_steps,
+            n_plan_steps=n_plan_steps,
+            action_dim=self.action_dim,
             dtype=Z0_lo.dtype,
         )
 
@@ -715,12 +737,12 @@ class DT_Plan_Sys:
         else:
             Z0s = _random_points_in_box(key, Z0_lo, Z0_hi, n_samples)
 
-        n_plan, n_plan_steps = action_seq.shape[0], action_seq.shape[1]
+        n_plan = action_seq.shape[0]
         t_grid = _make_tgrid(n_total_steps, self.step_size)
 
         Z0s = Z0s[:, None, :].repeat(n_plan, axis=1)  # (n_samples, n_plan, D)
         
         sim_one = lambda z0: self._simulate(z0, action_seq, start=0)
         trajs = jax.vmap(sim_one)(Z0s)
-        # trajs: (n_samples, n_plan, n_plan_steps+1, D)
+        # trajs: (n_samples, n_plan, n_total_steps+1, D)
         return t_grid, trajs

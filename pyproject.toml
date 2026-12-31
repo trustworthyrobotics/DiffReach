@@ -1,18 +1,36 @@
 [project]
 name = "diffreach"
 version = "0.0.0"
+license = "MIT"
 requires-python = "==3.12.*"
 dependencies = [
-    "immrax[cuda]",
-    "jax2onnx==0.10.1",
+    "immrax",
+    "immutabledict",
+    "jax==0.8.1",
     "jax-verify",
     "jaxonnxruntime",
+    "linrax==0.3.0",
+    "matplotlib",
+    "numpy",
+    "onnx",
+    "pyyaml",
 ]
+
+[project.optional-dependencies]
+cuda12 = ["jax[cuda12]==0.8.1"]
+export = ["equinox", "jax2onnx==0.10.1"]
+
+[dependency-groups]
+test = ["pytest"]
 
 [tool.uv]
 package = false
+# jax-verify declares an unpinned Git URL for einshape.
+override-dependencies = [
+    "einshape @ git+https://github.com/deepmind/einshape.git@d91ab136da3d97f4ba2b4582531cdc2dfd9fab0a",
+]
 
 [tool.uv.sources]
-jax-verify = { git = "https://github.com/keyis2/jax_verify.git", rev = "same_slope" }
-jaxonnxruntime = { git = "https://github.com/keyis2/jaxonnxruntime.git" }
-immrax = { git = "https://github.com/keyis2/immrax", rev = "diffreach" }
+immrax = { git = "https://github.com/keyis2/immrax", rev = "a433de615cf4d683a4705706c18d7e71e82c4914" }
+jax-verify = { git = "https://github.com/keyis2/jax_verify.git", rev = "a6aff819731cfb037f4d497c2decf8840a011e67" }
+jaxonnxruntime = { git = "https://github.com/keyis2/jaxonnxruntime.git", rev = "51fcb6ebde31620a81bf6656b0762ef6914ea534" }

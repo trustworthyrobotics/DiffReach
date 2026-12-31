@@ -18,7 +18,7 @@ sim_n_samples: 64
 
 variable_names: [x1, x2, u1, u2]
 # dynamics: "models/dynamics/ct_plan/test.py"
-dynamics: "models/dynamics/ct_plan/test_nn.onnx"
+dynamics: "models/dynamics/ct_plan/test.onnx"
 
 initial_set:
   - [-0.4, -0.3]  # x1

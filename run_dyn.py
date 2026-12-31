@@ -1,8 +1,3 @@
-"""
-Usage:
-  python run.py path/to/config.yaml
-"""
-
 from __future__ import annotations
 import argparse
 import time
@@ -10,9 +5,6 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import jax
-# jax.config.update('jax_platforms', 'cpu')
-jax.config.update("jax_enable_x64", True)
-jax.config.update("jax_default_matmul_precision", "highest")
 
 import jax.numpy as jnp
 
@@ -23,7 +15,7 @@ from src.utils.load import (
     load_nn_dynamics
 )
 from src.utils.vis import visualize_flowpipe_time, visualize_flowpipe_xy
-from src.systems import CT_Dyn_Sys, DT_Dyn_Sys
+from src.systems import CT_Dyn_Sys, DT_Dyn_Sys, _positive_step_count
 from src.reachability import CT_Dyn_Reach, DT_Dyn_Reach
 from src.reachability_baseline import CT_Dyn_Reach_immrax
 import src.settings as settings
@@ -51,9 +43,13 @@ class Launcher_DynSys:
         self.nn_dyn: bool = bool(cfg.get("nn_dyn", False))
         self.var_names: List[str] = list(cfg["variable_names"])
 
-        self.n_total_steps: int = int(cfg["n_total_steps"])
+        self.n_total_steps: int = _positive_step_count(cfg["n_total_steps"], "n_total_steps")
         self.discrete: bool = bool(cfg.get("discrete", False))
-        self.step_size: float = float(cfg["step_size"])
+        self.step_size = float(cfg["step_size"])
+        if self.discrete:
+            if self.step_size != 1:
+                raise ValueError("Discrete-time dynamics require step_size=1.")
+            self.step_size = 1
 
         init_remainder = cfg.get("init_remainder", 1e-1)
         if isinstance(init_remainder, list):
@@ -103,12 +99,9 @@ class Launcher_DynSys:
     def _build_system(self):
         assert self.D_a == 0, "This launcher is for dynamics without control."
         if self.discrete:
-            self.step_size: int = int (self.cfg["step_size"])
-            assert self.step_size == 1, "Discrete-time dynamics only support step_size=1."
             self.dynamics_class = DT_Dyn_Sys
             self.reach_class = DT_Dyn_Reach
         else:
-            self.step_size: float = float(self.cfg["step_size"])
             self.dynamics_class = CT_Dyn_Sys
             if self.cfg.get("engine", "") == "immrax":
                 print("[info] Using immrax-based reachability engine.")
@@ -220,6 +213,13 @@ class Launcher_DynSys:
 
     def _report(self) -> None:
         print("Total steps: ", self.n_total_steps)
+        if not jnp.all(jnp.isfinite(self.lowers) & jnp.isfinite(self.uppers) & (self.lowers <= self.uppers)):
+            print("[warning] Invalid or nonfinite bounds. Verification is inconclusive.")
+            return
+        if not jnp.all(self.shrinked):
+            failed = int(jnp.count_nonzero(~self.shrinked.astype(bool)))
+            print(f"[warning] Picard inclusion failed for {failed} of {self.shrinked.size} "
+                  "component checks. Verification is inconclusive. Check step_size and init_remainder.")
         agg_L = jnp.min(self.lowers, axis=0)[None]  # [1, n_total_steps+1, D]
         agg_U = jnp.max(self.uppers, axis=0)[None]  # [1, n_total_steps+1, D]
 
@@ -231,12 +231,7 @@ class Launcher_DynSys:
             hi_i = float(agg_U[0, -1, i])
             print(f"{name}(T) ∈ [{lo_i}, {hi_i}]")
         vol = float(calculate_volume(self.lowers[..., :self.D_s], self.uppers[..., :self.D_s], union_init=True))
-        print(f"vag volume = {vol:.6e}")
-
-        # Picard initial shrinkage report
-        picard_shrinked_rate =  self.shrinked.sum() / self.shrinked.size
-        if picard_shrinked_rate < 1:
-            print(f"[info] Picard shrinked {picard_shrinked_rate*100:.2f}% of partitions across all steps. The result might be very conservative or unsound.")
+        print(f"Mean normalized volume = {vol:.6e}")
 
         if self.trajs is not None:
             # soundness check
@@ -340,11 +335,15 @@ class Launcher_DynSys:
     def replay(self) -> None:
         print(f"[info] Loading results from {self.output_dir}...")
         self._load_results()
-        self._report()
+        if self.ver:
+            self._report()
         self._visualize()
 
 
-def main():
+def run_cli(launcher_class):
+    """Apply the command-line precision settings only when running a script."""
+    jax.config.update("jax_enable_x64", True)
+    jax.config.update("jax_default_matmul_precision", "highest")
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=str, help="Path to YAML config.")
     parser.add_argument("--sim", action="store_true", help="Run trajectory simulation.")
@@ -353,12 +352,19 @@ def main():
     parser.add_argument("--load", action="store_true", help="Load results from output directory instead of running.")
     args = parser.parse_args()
 
+    if not (args.sim or args.ver):
+        parser.error("choose --sim, --ver, or both")
+
     cfg = load_yaml(args.config)
-    launcher = Launcher_DynSys(cfg, sim=args.sim, ver=args.ver, debug=args.debug)
+    launcher = launcher_class(cfg, sim=args.sim, ver=args.ver, debug=args.debug)
     if args.load:
         launcher.replay()
     else:
         launcher.run()
+
+
+def main():
+    run_cli(Launcher_DynSys)
 
 
 if __name__ == "__main__":

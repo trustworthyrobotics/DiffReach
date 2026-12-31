@@ -59,8 +59,16 @@ def load_nn_dynamics(nn_path: str, D_s: int, D_a: int, discrete: bool) -> Callab
     return f if not discrete else f_d
 
 def load_controller(controller_path: str):
-    controller_path = Path(controller_path)
-    model=onnx.load_model(controller_path.with_suffix(".onnx"))
+    path = Path(controller_path).with_suffix(".onnx")
+    if not path.exists():
+        from src.utils.download_controllers import DIRECTORY, MODELS
+
+        if path.name in MODELS and path.resolve().parent == DIRECTORY:
+            raise FileNotFoundError(
+                f"Missing {path}. Run `python -m src.utils.download_controllers` "
+                "from the DiffReach repository root."
+            )
+    model = onnx.load_model(path)
     in_names=[vi.name for vi in model.graph.input]
     backend=ONNXJaxBackend.prepare(model)
     def f(x):

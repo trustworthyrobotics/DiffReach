@@ -6,7 +6,6 @@ import jax
 import jax.numpy as jnp
 
 Array = jnp.ndarray
-M = 1e5
 
 
 # =========================
@@ -255,9 +254,11 @@ class Interval:
 
     def pow(self, n: int):
         """
-        Elementwise power for integer n ≥ 0.
+        Elementwise power for integer n.
         Handles even/odd n and sign changes like Flow*.
         """
+        if n < 0:
+            return self.recip().pow(-n)._unbounded_where((self.lo <= 0) & (self.hi >= 0))
         if n == 0:
             # x^0 = 1 for any nonempty interval
             ones = jnp.ones_like(self.lo)
@@ -281,49 +282,22 @@ class Interval:
 
         return Interval(lo_pow, hi_pow, self.out_shape)
 
+    def _unbounded_where(self, mask: Array) -> "Interval":
+        return Interval(jnp.where(mask, -jnp.inf, self.lo),
+                        jnp.where(mask, jnp.inf, self.hi), self.out_shape)
+
     def recip(self) -> "Interval":
-        """
-        Interval reciprocal 1 / self, matching Flow* semantics:
-        if interval crosses 0, result = unbounded (-M, +M).
-        """
-        lo_d, hi_d = self.lo, self.hi
-
-        # check zero crossing
-        crosses_zero = (lo_d <= 0) & (hi_d >= 0)
-
-        # safe reciprocal bounds
-        inv_lo = 1.0 / hi_d
-        inv_hi = 1.0 / lo_d
-        inv_lo, inv_hi = jnp.minimum(inv_lo, inv_hi), jnp.maximum(inv_lo, inv_hi)
-        result = Interval(inv_lo, inv_hi, self.out_shape)
-
-        # replace with unbounded interval if crosses zero
-        lo_res = jnp.where(crosses_zero, -M, result.lo)
-        hi_res = jnp.where(crosses_zero, M, result.hi)
-        return Interval(lo_res, hi_res, self.out_shape)
+        crosses = (self.lo <= 0) & (self.hi >= 0)
+        lo = 1.0 / jnp.where(crosses, 1, self.hi)
+        hi = 1.0 / jnp.where(crosses, 1, self.lo)
+        return Interval(lo, hi, self.out_shape)._unbounded_where(crosses)
 
     def div(self, other):
-        """
-        Interval division self / other, matching Flow* semantics:
-        if denominator crosses 0, result = unbounded (-M, +M).
-        """
-        lo_d, hi_d = other.lo, other.hi
-
-        # check zero crossing
-        crosses_zero = (lo_d <= 0) & (hi_d >= 0)
-
-        # safe reciprocal bounds
-        inv_lo = 1.0 / hi_d
-        inv_hi = 1.0 / lo_d
-        inv_lo, inv_hi = jnp.minimum(inv_lo, inv_hi), jnp.maximum(inv_lo, inv_hi)
-        inv = Interval(inv_lo, inv_hi, other.out_shape)
-
-        result = self.mul(inv)
-
-        # replace with unbounded interval if denominator crosses zero
-        lo_res = jnp.where(crosses_zero, -M, result.lo)
-        hi_res = jnp.where(crosses_zero, M, result.hi)
-        return Interval(lo_res, hi_res, self.out_shape)
+        # Mask before multiplying so even zero numerators avoid 0 * inf.
+        crosses = (other.lo <= 0) & (other.hi >= 0)
+        safe = Interval(jnp.where(crosses, 1, other.lo),
+                        jnp.where(crosses, 1, other.hi), other.out_shape)
+        return self.mul(safe.recip())._unbounded_where(crosses)
 
     def square(self) -> "Interval":
         l2 = self.lo * self.lo
@@ -438,76 +412,43 @@ def iv_tanh(I: Interval) -> Interval:
     return Interval(jnp.tanh(I.lo), jnp.tanh(I.hi))
 
 def iv_tan(Iv: Interval) -> Interval:
-    """
-    Image of tan over interval Iv.
-    Preconditions: Iv must not cross a pole x = pi/2 + k*pi.
-    On each pole-free branch tan is strictly increasing, so min/max are at the endpoints.
-    """
-    halfpi = jnp.pi / 2.0
-    pi = jnp.pi
+    # On a span shorter than pi, a pole reverses endpoint order.
+    # Also catch endpoints rounded to the nearest representable pole:
+    # |cos(x)| <= distance to the pole <= half a floating-point step.
+    def at_pole(x):
+        step = jnp.spacing(jax.lax.stop_gradient(x))
+        return jnp.abs(jnp.cos(x)) <= 0.5 * jnp.abs(step)
 
-    # Detect any pole (pi/2 + k*pi) in [lo, hi]
-    k_lo = jnp.ceil((Iv.lo - halfpi) / pi)
-    k_hi = jnp.floor((Iv.hi - halfpi) / pi)
-    crosses_pole = k_hi >= k_lo
-
-    def _raise_if_pole(flag):
-        if bool(jnp.any(flag)):
-            raise ValueError("tan: interval crosses a pole (pi/2 + k*pi).")
-    if hasattr(jax, "debug") and hasattr(jax.debug, "callback"):
-        jax.debug.callback(_raise_if_pole, crosses_pole)
-
-    lo_img = jnp.tan(Iv.lo)
-    hi_img = jnp.tan(Iv.hi)
-    lo_out = jnp.minimum(lo_img, hi_img)
-    hi_out = jnp.maximum(lo_img, hi_img)
-    return Interval(lo_out, hi_out)
+    lo, hi = jnp.tan(Iv.lo), jnp.tan(Iv.hi)
+    pole = (Iv.hi - Iv.lo >= jnp.pi) | (lo > hi) | at_pole(Iv.lo) | at_pole(Iv.hi)
+    return Interval(lo, hi, Iv.out_shape)._unbounded_where(pole)
 
 def iv_exp(I: Interval) -> Interval:
     return Interval(jnp.exp(I.lo), jnp.exp(I.hi))
 
+def _positive_domain(I: Interval, allow_zero=False):
+    invalid = I.lo < 0 if allow_zero else I.lo <= 0
+    # Keep singular operations out of inactive JAX branches.
+    return jnp.where(invalid, 1, I.lo), jnp.where(invalid, 1, I.hi), invalid
+
 def iv_log(I: Interval) -> Interval:
-    eps = jnp.finfo(I.lo.dtype).tiny
-    lo = jnp.maximum(I.lo, eps)
-    hi = jnp.maximum(I.hi, lo)
-    return Interval(jnp.log(lo), jnp.log(hi))
+    lo, hi, invalid = _positive_domain(I)
+    return Interval(jnp.log(lo), jnp.log(hi), I.out_shape)._unbounded_where(invalid)
 
 def iv_sqrt(I: Interval) -> Interval:
-    lo = jnp.maximum(I.lo, 0.0)
-    hi = jnp.maximum(I.hi, lo)
-    return Interval(jnp.sqrt(lo), jnp.sqrt(hi))
+    lo, hi, invalid = _positive_domain(I, allow_zero=True)
+    return Interval(jnp.sqrt(lo), jnp.sqrt(hi), I.out_shape)._unbounded_where(invalid)
 
 def iv_recip(I: Interval) -> Interval:
-    crosses_zero = (I.lo <= 0.0) & (I.hi >= 0.0)
-    lo = 1.0 / I.hi
-    hi = 1.0 / I.lo
-    lo2 = jnp.minimum(lo, hi)
-    hi2 = jnp.maximum(lo, hi)
-    lo_out = jnp.where(crosses_zero, -jnp.inf, lo2)
-    hi_out = jnp.where(crosses_zero,  jnp.inf, hi2)
-    return Interval(lo_out, hi_out)
+    return I.recip()
 
 def iv_pow_scalar(I: Interval, p: float) -> Interval:
     if float(p).is_integer():
-        k = int(p)
-        if k == 0:
-            one = jnp.ones_like(I.lo)
-            return Interval(one, one)
-        if k < 0:
-            pos = iv_pow_scalar(I, -k)
-            return iv_recip(pos)
-        if k == 1:
-            return Interval(I.lo, I.hi)
-        if k == 2:
-            return I.square()
-        out = Interval(I.lo, I.hi)
-        for _ in range(k - 1):
-            out = out.mul(I)
-        return out
-    else:
-        lo = jnp.maximum(I.lo, 0.0)
-        hi = jnp.maximum(I.hi, lo)
-        return Interval(lo**p, hi**p)
+        return I.pow(int(p))
+    lo, hi, invalid = _positive_domain(I, allow_zero=p > 0)
+    if p < 0:
+        lo, hi = hi, lo
+    return Interval(lo**p, hi**p, I.out_shape)._unbounded_where(invalid)
 
 # f'' and f^{(3)} interval helpers for common unaries
 def iv_sin_fpp(I: Interval) -> Interval:  # -sin
@@ -528,38 +469,31 @@ def iv_exp_fppp(I: Interval) -> Interval:  # exp
 def iv_tanh_fpp(I: Interval) -> Interval:  # -2 tanh (1 - tanh^2)
     T = iv_tanh(I); T2 = T.square(); one_minus_T2 = Interval(1.0 - T2.hi, 1.0 - T2.lo)
     return T.mul(one_minus_T2).mul(Interval(jnp.asarray(-2.0, T.lo.dtype), jnp.asarray(-2.0, T.hi.dtype)))
-def iv_tanh_fppp(I: Interval) -> Interval:  # 2(1 - 4t^2 + 3 t^4)
-    T = iv_tanh(I); T2 = T.square(); T4 = T2.square()
-    one = Interval(jnp.ones_like(T.lo), jnp.ones_like(T.hi))
-    fourT2 = T2.mul(Interval(jnp.asarray(4.0, T.lo.dtype), jnp.asarray(4.0, T.hi.dtype)))
-    threeT4 = T4.mul(Interval(jnp.asarray(3.0, T.lo.dtype), jnp.asarray(3.0, T.hi.dtype)))
-    inner = one.add(iv_neg(fourT2)).add(threeT4)
-    two = Interval(jnp.asarray(2.0, T.lo.dtype), jnp.asarray(2.0, T.hi.dtype))
-    return inner.mul(two)
+def iv_tanh_fppp(I: Interval) -> Interval:
+    # -2(1 - t²)(1 - 3t²), t = tanh(x)
+    t2 = iv_tanh(I).square()
+    return t2.scale(-1).add(1).mul(t2.scale(-3).add(1)).scale(-2)
 
-def iv_log_fpp(I: Interval) -> Interval:  # -1/x^2
-    inv2 = iv_pow_scalar(I, -2.0)
-    return iv_neg(inv2)
-def iv_log_fppp(I: Interval) -> Interval:  # 2/x^3
-    return iv_pow_scalar(I, -3.0).mul(Interval(jnp.asarray(2.0, I.lo.dtype), jnp.asarray(2.0, I.hi.dtype)))
+def iv_log_fpp(I: Interval) -> Interval:
+    return I.pow(-2).scale(-1)._unbounded_where(I.lo <= 0)
 
-def iv_sqrt_fpp(I: Interval) -> Interval:  # -1/(4 x^{3/2})
-    pow_m32 = iv_pow_scalar(I, -1.5)
-    return pow_m32.mul(Interval(jnp.asarray(-0.25, I.lo.dtype), jnp.asarray(-0.25, I.hi.dtype)))
-def iv_sqrt_fppp(I: Interval) -> Interval:  # 3/(8 x^{5/2})
-    pow_m52 = iv_pow_scalar(I, -2.5)
-    return pow_m52.mul(Interval(jnp.asarray(3.0/8.0, I.lo.dtype), jnp.asarray(3.0/8.0, I.hi.dtype)))
+def iv_log_fppp(I: Interval) -> Interval:
+    return I.pow(-3).scale(2)._unbounded_where(I.lo <= 0)
 
-def iv_tan_fpp(I: Interval) -> Interval:  # 2 tan sec^2
-    Tan = iv_tan(I); Cos = iv_cos(I); Sec = iv_recip(Cos); Sec2 = Sec.square()
-    two = Interval(jnp.asarray(2.0, I.lo.dtype), jnp.asarray(2.0, I.hi.dtype))
-    return two.mul(Tan.mul(Sec2))
-def iv_tan_fppp(I: Interval) -> Interval:  # 2 sec^2 (1 + 2 tan^2)
-    Tan = iv_tan(I); Tan2 = Tan.square(); Cos = iv_cos(I); Sec = iv_recip(Cos); Sec2 = Sec.square()
-    one = Interval(jnp.ones_like(I.lo), jnp.ones_like(I.hi))
-    inner = one.add(Tan2.mul(Interval(jnp.asarray(2.0, I.lo.dtype), jnp.asarray(2.0, I.hi.dtype))))
-    two = Interval(jnp.asarray(2.0, I.lo.dtype), jnp.asarray(2.0, I.hi.dtype))
-    return two.mul(Sec2.mul(inner))
+def iv_sqrt_fpp(I: Interval) -> Interval:
+    return iv_pow_scalar(I, -1.5).scale(-0.25)
+
+def iv_sqrt_fppp(I: Interval) -> Interval:
+    return iv_pow_scalar(I, -2.5).scale(3.0 / 8.0)
+
+def iv_tan_fpp(I: Interval) -> Interval:
+    t = iv_tan(I)
+    return t.mul(t.square().add(1)).scale(2)
+
+def iv_tan_fppp(I: Interval) -> Interval:
+    # 2 sec²(x) (1 + 3 tan²(x))
+    t2 = iv_tan(I).square()
+    return t2.add(1).mul(t2.scale(3).add(1)).scale(2)._unbounded_where(jnp.isinf(t2.hi))
 
 def iv_intersect(I1: Interval, I2: Interval) -> Interval:
     # Intersection of two axis-aligned intervals (elementwise).

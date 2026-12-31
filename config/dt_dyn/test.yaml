@@ -10,7 +10,7 @@ sim_n_samples: 64
 
 variable_names: [x1, x2]
 # dynamics: "models/dynamics/dt_dyn/test.py"
-dynamics: "models/dynamics/dt_dyn/test_nn.onnx"
+dynamics: "models/dynamics/dt_dyn/test.onnx"
 
 initial_set:
   - [-0.4, -0.3]  # x1

@@ -15,7 +15,7 @@ dynamics: "models/dynamics/ct_ctl/cartpole.py"
 controller: "models/controllers/ct_ctl/cartpole.onnx"
 # Optional reference input for controllers that expect [state, reference].
 # The shape of reference_seq should be (control_steps, reference_dim).
-# control_steps = round(n_total_steps / n_steps_per_control)
+# control_steps = n_total_steps // n_steps_per_control (must divide exactly).
 # It does not apply for this cartpole example, so we set reference_dim to 0 and reference_seq to null.
 reference_dim: 0
 reference_seq: null
